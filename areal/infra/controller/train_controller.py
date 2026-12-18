@@ -869,6 +869,36 @@ class TrainController:
             drop_incomplete_group=drop_incomplete_group,
         )
 
+    def prepare_packed_batch(
+        self,
+        dataloader: StatefulDataLoader,
+        workflow: WorkflowLike,
+        workflow_kwargs: dict[str, Any],
+        should_accept_fn: str | None = None,
+        group_size: int = 1,
+        extra_prompts: int = 0,
+        reward_normalization: bool = False,
+        drop_incomplete_group: bool = False,
+        min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """RollPacker batch preparation (delegates to the rollout engine)."""
+        return self.rollout.prepare_packed_batch(
+            dataloader=dataloader,
+            workflow=workflow,
+            workflow_kwargs=workflow_kwargs,
+            should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
+            group_size=group_size,
+            extra_prompts=extra_prompts,
+            dynamic_bs=False,
+            reward_normalization=reward_normalization,
+            reward_normalization_use_std=reward_normalization_use_std,
+            drop_incomplete_group=drop_incomplete_group,
+            min_usable_group_size=min_usable_group_size,
+        )
+
     def rollout_batch(
         self,
         data: list[dict[str, Any]],

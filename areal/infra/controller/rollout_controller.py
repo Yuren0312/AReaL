@@ -1664,6 +1664,21 @@ class RolloutController:
         trajectories = [r.trajectory if r is not None else None for r in results]
         return [t for t in trajectories if t is not None]
 
+    def prepare_packed_batch(self, *args, **kwargs) -> list[dict[str, Any]]:
+        """RollPacker batch preparation.
+
+        Not implemented on the distributed RolloutController RPC path yet:
+        per-task cancellation and prompt-stream state must live on the
+        dispatcher that owns the tasks. Use the single-process
+        WorkflowExecutor / RemoteInfEngine rollout path with
+        ``rollpacker.enable=true``.
+        """
+        raise NotImplementedError(
+            "rollpacker.enable=True is not supported on the distributed "
+            "RolloutController path yet; use the WorkflowExecutor/"
+            "RemoteInfEngine rollout backend."
+        )
+
     def compute_logp(self, data: list[dict[str, Any]]) -> list[Any]:
         """Compute token log-probabilities for trajectories via remote workers."""
         if len(data) == 0:

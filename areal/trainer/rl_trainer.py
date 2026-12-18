@@ -93,6 +93,39 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("RLTrainer")
 
+def _apply_rollpacker_workflow(workflow, workflow_kwargs, config):
+    """Swap RLVR/MultiTurn workflows for packed variants when RollPacker is on.
+
+    Injects ``group_size=config.gconfig.n_samples`` and
+    ``extra_samples=config.rollpacker.extra_samples`` into ``workflow_kwargs``.
+    """
+    rp = getattr(config, "rollpacker", None)
+    if rp is None or not rp.enable:
+        return workflow, workflow_kwargs
+    from areal.workflow.multi_turn import MultiTurnWorkflow, PackedAgenticWorkflow
+    from areal.workflow.rlvr import PackedRLVRWorkflow, RLVRWorkflow
+
+    kwargs = dict(workflow_kwargs or {})
+    is_rlvr = workflow is RLVRWorkflow or (
+        isinstance(workflow, str) and workflow.endswith("rlvr.RLVRWorkflow")
+    )
+    is_mt = workflow is MultiTurnWorkflow or (
+        isinstance(workflow, str) and workflow.endswith("multi_turn.MultiTurnWorkflow")
+    )
+    is_packed_rlvr = workflow is PackedRLVRWorkflow or (
+        isinstance(workflow, str) and workflow.endswith("rlvr.PackedRLVRWorkflow")
+    )
+    is_packed_mt = workflow is PackedAgenticWorkflow or (
+        isinstance(workflow, str) and workflow.endswith("multi_turn.PackedAgenticWorkflow")
+    )
+    if is_rlvr:
+        workflow = PackedRLVRWorkflow
+    elif is_mt:
+        workflow = PackedAgenticWorkflow
+    if is_rlvr or is_mt or is_packed_rlvr or is_packed_mt:
+        kwargs["group_size"] = int(config.gconfig.n_samples)
+        kwargs["extra_samples"] = int(rp.extra_samples)
+    return workflow, kwargs
 
 def _collect_trainable_rollout_batch(
     prepare_batch: Callable[[], list[dict[str, Any]]],
@@ -933,6 +966,9 @@ class PPOTrainer:
         eval_workflow_kwargs = self._maybe_inject_r3_workflow_kwargs(
             eval_workflow, eval_workflow_kwargs
         )
+        workflow, workflow_kwargs = _apply_rollpacker_workflow(
+            workflow, workflow_kwargs, config
+        )
 
         # Initialize proxy workers if not using RolloutWorkflow
         if workflow is None:
@@ -1020,15 +1056,37 @@ class PPOTrainer:
                     prepare_kwargs["reward_normalization_use_std"] = (
                         config.gconfig.reward_normalization_use_std
                     )
-                rollout_batch = _collect_trainable_rollout_batch(
-                    functools.partial(
-                        self.actor.prepare_batch,
-                        self.train_dataloader,
-                        **prepare_kwargs,
-                    ),
-                    dynamic_bs=config.dynamic_bs,
-                    min_batch_size=min_consumer_batch_size,
-                )
+                _rp_cfg = getattr(config, "rollpacker", None)
+                if _rp_cfg is not None and _rp_cfg.enable:
+                    packed_prepare = getattr(self.actor, "prepare_packed_batch", None)
+                    if packed_prepare is None:
+                        raise NotImplementedError(
+                            "rollpacker.enable=True requires prepare_packed_batch "
+                            "on the rollout engine (got "
+                            f"{type(self.actor).__name__})"
+                        )
+                    packed_kwargs = dict(prepare_kwargs)
+                    packed_kwargs.pop("dynamic_bs", None)
+                    rollout_batch = _collect_trainable_rollout_batch(
+                        functools.partial(
+                            packed_prepare,
+                            self.train_dataloader,
+                            extra_prompts=_rp_cfg.extra_prompts,
+                            **packed_kwargs,
+                        ),
+                        dynamic_bs=False,
+                        min_batch_size=min_consumer_batch_size,
+                    )
+                else:
+                    rollout_batch = _collect_trainable_rollout_batch(
+                        functools.partial(
+                            self.actor.prepare_batch,
+                            self.train_dataloader,
+                            **prepare_kwargs,
+                        ),
+                        dynamic_bs=config.dynamic_bs,
+                        min_batch_size=min_consumer_batch_size,
+                    )
             rollout_ended_at = time.time()
             if trace_observer is not None:
                 tracker = stats_tracker.get()

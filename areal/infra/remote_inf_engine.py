@@ -1965,6 +1965,57 @@ class RemoteInfEngine(InferenceEngine):
             dynamic_bs=dynamic_bs,
         )
 
+    def cancel_task(self, task_id: int) -> bool:
+        """Best-effort cancellation of an in-flight rollout task (RollPacker)."""
+        return self.workflow_executor.cancel_task(task_id)
+
+    def prepare_packed_batch(
+        self,
+        dataloader: StatefulDataLoader,
+        workflow: WorkflowLike,
+        workflow_kwargs: dict[str, Any] | None = None,
+        should_accept_fn: Callable[[dict[str, Any]], bool] | str | None = None,
+        group_size: int = 1,
+        extra_prompts: int = 0,
+        dynamic_bs: bool = False,
+        reward_normalization: bool = False,
+        drop_incomplete_group: bool = False,
+        min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
+        poll_interval: float = 0.05,
+        quiesce_timeout: float = 2.0,
+        wait_timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """RollPacker variant of :meth:`prepare_batch`.
+
+        ``workflow`` must be a packed workflow (``PackedRLVRWorkflow`` /
+        ``PackedAgenticWorkflow``) whose constructor receives ``group_size``
+        and ``extra_samples`` via ``workflow_kwargs``. It is resolved without
+        the ``GroupedRolloutWorkflow`` wrapper because the packed workflow
+        already returns ``group_size`` trajectories per prompt.
+        """
+        del dynamic_bs, reward_normalization, drop_incomplete_group
+        del min_usable_group_size, reward_normalization_use_std
+        resolved_workflow = self._resolve_workflow(
+            workflow,
+            workflow_kwargs,
+            group_size=1,
+        )
+        resolved_should_accept_fn = self._resolve_should_accept_fn(
+            should_accept_fn, should_accept_kwargs
+        )
+        return self.workflow_executor.prepare_packed_batch(
+            dataloader=dataloader,
+            workflow=resolved_workflow,
+            should_accept_fn=resolved_should_accept_fn,
+            group_size=group_size,
+            extra_prompts=extra_prompts,
+            poll_interval=poll_interval,
+            quiesce_timeout=quiesce_timeout,
+            wait_timeout=wait_timeout,
+        )
+
     @trace_perf("remote_inf_engine.pause_generation", category="misc")
     def pause_generation(self):
         """Pause request submission for async rollout."""

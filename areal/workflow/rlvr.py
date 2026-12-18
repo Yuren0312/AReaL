@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -205,3 +206,154 @@ class RLVRWorkflow(RolloutWorkflow):
                 )
             )
         return batched
+class PackedRLVRWorkflow(RLVRWorkflow):
+    """RLVR workflow with intra-prompt RollPacker racing.
+
+    Runs ``group_size + extra_samples`` single-sample candidates concurrently
+    for one prompt, keeps the first ``group_size`` candidates with a finite
+    reward and a policy version consistent with the engine, cancels the losers
+    through :class:`SessionFence`, and returns a concatenated tensor dict with
+    batch dimension ``group_size`` plus a ``rollout_group`` carrying the
+    per-trajectory rewards.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        group_size: int = 1,
+        extra_samples: int = 0,
+        quiesce_timeout: float = 2.0,
+        **kwargs: Any,
+    ):
+        super().__init__(*args, **kwargs)
+        if group_size <= 0:
+            raise ValueError(f"group_size must be positive, got {group_size}")
+        if extra_samples < 0:
+            raise ValueError(f"extra_samples must be >= 0, got {extra_samples}")
+        self.group_size = int(group_size)
+        self.extra_samples = int(extra_samples)
+        self.quiesce_timeout = float(quiesce_timeout)
+
+    def _build_single(
+        self, resp: ModelResponse, reward: float
+    ) -> dict[str, torch.Tensor]:
+        """Build the batch-dim-1 tensor dict for one response (mirrors
+        :meth:`RLVRWorkflow.arun_episode`)."""
+        seq = resp.input_tokens + resp.output_tokens
+        logprobs = [0.0] * resp.input_len + resp.output_logprobs
+        loss_mask = [0] * resp.input_len + [1] * resp.output_len
+        versions = [-1] * resp.input_len + resp.output_versions
+        turn_ids = [-1] * resp.input_len + [0] * resp.output_len
+
+        res = {
+            "input_ids": torch.tensor(seq, dtype=torch.int32),
+            "loss_mask": torch.tensor(loss_mask, dtype=torch.int32),
+            "logprobs": torch.tensor(logprobs, dtype=torch.float32),
+            "versions": torch.tensor(versions, dtype=torch.int32),
+            "turn_ids": torch.tensor(turn_ids, dtype=torch.int32),
+            "attention_mask": torch.ones(len(seq), dtype=torch.bool),
+            "rewards": torch.tensor(reward, dtype=torch.float32),
+            "is_truncated": torch.tensor(
+                resp.stop_reason == "length", dtype=torch.bool
+            ),
+        }
+        if self.gconfig.score_centering_top_k:
+            from areal.utils.score_centering import trajectory_heads
+
+            res.update(trajectory_heads(resp, self.gconfig.score_centering_top_k))
+        batched = {k: v.unsqueeze(0) for k, v in res.items()}
+        if resp.routed_experts is not None:
+            if self.r3_num_moe_layers is None or self.r3_topk is None:
+                raise ValueError(
+                    "PackedRLVRWorkflow received routed_experts but R3 MoE shape is "
+                    "not configured. Pass r3_num_moe_layers and r3_topk."
+                )
+            from areal.engine.r3.preprocess import preprocess_routed_experts_batch
+
+            batched.update(
+                preprocess_routed_experts_batch(
+                    [resp.routed_experts],
+                    seq_lens=[len(seq)],
+                    num_moe_layers=self.r3_num_moe_layers,
+                    topk=self.r3_topk,
+                )
+            )
+        return batched
+
+    async def arun_episode(
+        self, engine: InferenceEngine, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from areal.infra.rollpacker.race import PackedGroupRunner
+        from areal.utils.data import (
+            RolloutGroup,
+            concat_padded_tensors,
+            get_batch_size,
+        )
+
+        # NOTE: load reward function dynamically if given as string
+        if isinstance(self.reward_fn, str):
+            self.reward_fn = import_from_string(self.reward_fn)
+            self.async_reward_fn = AsyncRewardWrapper(self.reward_fn)
+
+        input_ids = self.get_input_ids_fn(
+            self.data_extract_prompt_fn(data),
+            self.tokenizer,
+            self.enable_thinking,
+        )
+        prompt_str = self.tokenizer.decode(input_ids)
+        candidate_gconfig = self.gconfig.new(n_samples=1)
+        get_version = getattr(engine, "get_version", None)
+        expected_version = get_version() if callable(get_version) else None
+
+        async def run_candidate(idx: int) -> dict[str, Any]:
+            req = ModelRequest(
+                rid=uuid.uuid4().hex,
+                input_ids=input_ids,
+                gconfig=candidate_gconfig,
+                tokenizer=self.tokenizer,
+            )
+            resp, reward = await RLVRWorkflow._collect_samples(
+                self, engine, req, prompt_str, data
+            )
+            finite = isinstance(reward, (int, float)) and math.isfinite(
+                float(reward)
+            )
+            version_ok = (
+                expected_version is None
+                or not resp.output_versions
+                or max(resp.output_versions) == expected_version
+            )
+            return {
+                "resp": resp,
+                "reward": float(reward) if finite else float("nan"),
+                "valid": bool(finite and version_ok),
+            }
+
+        runner = PackedGroupRunner(
+            self.group_size,
+            self.extra_samples,
+            validator=lambda cand: bool(cand.get("valid")),
+            quiesce_timeout=self.quiesce_timeout,
+        )
+        race = await runner.run(run_candidate)
+        stats_tracker.get(workflow_context.stat_scope()).scalar(
+            rollpacker_cancelled=race.cancelled,
+            rollpacker_invalid=race.invalid,
+            rollpacker_quiesced=float(race.quiesced),
+            rollpacker_cleanup_s=race.cleanup_remote_s,
+        )
+        if len(race.winners) < self.group_size:
+            raise RuntimeError(
+                f"PackedRLVRWorkflow: only {len(race.winners)}/{self.group_size} "
+                f"valid candidates (invalid={race.invalid}, errors={len(race.errors)})"
+            )
+        winners = [
+            cand for _, cand in sorted(race.winners, key=lambda item: item[0])
+        ]
+        items = [self._build_single(w["resp"], w["reward"]) for w in winners]
+        merged = concat_padded_tensors(items)
+        merged["rollout_group"] = RolloutGroup(
+            tuple(get_batch_size(item) for item in items),
+            tuple(float(w["reward"]) for w in winners),
+        )
+        return merged

@@ -56,6 +56,11 @@ class MultiTurnWorkflow(RolloutWorkflow):
         self.multi_turn_prompt_ids = s2[len(s1) :]
 
     async def arun_episode(self, engine: InferenceEngine, data: dict[str, Any]):
+        return await self._run_single(engine, data)
+
+    async def _run_single(
+        self, engine: InferenceEngine, data: dict[str, Any]
+    ) -> dict[str, torch.Tensor]:
         # Enforces `n_samples=1`
         # Placeholders for the results
         seq, logprobs, loss_mask, versions, turn_ids = [], [], [], [], []
@@ -140,3 +145,76 @@ class MultiTurnWorkflow(RolloutWorkflow):
             is_truncated=torch.tensor(is_truncated, dtype=torch.bool),
         )
         return {k: v.unsqueeze(0) for k, v in res.items()}
+class PackedAgenticWorkflow(MultiTurnWorkflow):
+    """Multi-turn (agentic) workflow with intra-prompt RollPacker racing.
+
+    Each candidate runs the full multi-turn episode (up to ``max_turns``
+    turns). The first ``group_size`` candidates with a finite reward are kept;
+    the losers are cancelled through :class:`SessionFence`.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        group_size: int = 1,
+        extra_samples: int = 0,
+        quiesce_timeout: float = 2.0,
+        **kwargs: Any,
+    ):
+        super().__init__(*args, **kwargs)
+        if group_size <= 0:
+            raise ValueError(f"group_size must be positive, got {group_size}")
+        if extra_samples < 0:
+            raise ValueError(f"extra_samples must be >= 0, got {extra_samples}")
+        self.group_size = int(group_size)
+        self.extra_samples = int(extra_samples)
+        self.quiesce_timeout = float(quiesce_timeout)
+
+    async def arun_episode(self, engine: InferenceEngine, data: dict[str, Any]):
+        import math
+
+        from areal.infra.rollpacker.race import PackedGroupRunner
+        from areal.utils.data import (
+            RolloutGroup,
+            concat_padded_tensors,
+            get_batch_size,
+        )
+
+        async def run_candidate(idx: int) -> dict[str, Any]:
+            result = await self._run_single(engine, data)
+            reward = float(result["rewards"].item())
+            return {
+                "result": result,
+                "reward": reward,
+                "valid": math.isfinite(reward),
+            }
+
+        runner = PackedGroupRunner(
+            self.group_size,
+            self.extra_samples,
+            validator=lambda cand: bool(cand.get("valid")),
+            quiesce_timeout=self.quiesce_timeout,
+        )
+        race = await runner.run(run_candidate)
+        stats_tracker.get(workflow_context.stat_scope()).scalar(
+            rollpacker_cancelled=race.cancelled,
+            rollpacker_invalid=race.invalid,
+            rollpacker_quiesced=float(race.quiesced),
+            rollpacker_cleanup_s=race.cleanup_remote_s,
+        )
+        if len(race.winners) < self.group_size:
+            raise RuntimeError(
+                f"PackedAgenticWorkflow: only {len(race.winners)}/"
+                f"{self.group_size} valid candidates "
+                f"(invalid={race.invalid}, errors={len(race.errors)})"
+            )
+        winners = [
+            cand for _, cand in sorted(race.winners, key=lambda item: item[0])
+        ]
+        items = [w["result"] for w in winners]
+        merged = concat_padded_tensors(items)
+        merged["rollout_group"] = RolloutGroup(
+            tuple(get_batch_size(item) for item in items),
+            tuple(float(w["reward"]) for w in winners),
+        )
+        return merged

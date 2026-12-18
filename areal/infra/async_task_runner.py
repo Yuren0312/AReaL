@@ -210,6 +210,13 @@ class AsyncTaskRunner(Generic[T]):
         self._active_task_ids: set[int] = set()
         self._active_task_ids_lock = threading.Lock()
 
+        # Cancellation support: handles of running asyncio tasks plus IDs of
+        # queued tasks cancelled before they were picked up by the event loop.
+        self._handles_lock = threading.Lock()
+        self._handles: dict[int, asyncio.Task[Any]] = {}
+        self._cancelled_lock = threading.Lock()
+        self._cancelled_ids: set[int] = set()
+
         # Will be set in initialize()
         self.logger = None
         self.thread: threading.Thread | None = None
@@ -378,6 +385,8 @@ class AsyncTaskRunner(Generic[T]):
                         # Remove task_id from active set now that task is complete
                         with self._active_task_ids_lock:
                             self._active_task_ids.discard(task_obj.task_input.task_id)
+                        with self._handles_lock:
+                            self._handles.pop(task_obj.task_input.task_id, None)
 
                         if self.enable_tracing and self.logger:
                             self.logger.info(
@@ -413,6 +422,44 @@ class AsyncTaskRunner(Generic[T]):
             # Clean up all remaining active task IDs
             with self._active_task_ids_lock:
                 self._active_task_ids.clear()
+            with self._handles_lock:
+                self._handles.clear()
+            with self._cancelled_lock:
+                self._cancelled_ids.clear()
+
+    @staticmethod
+    async def _raise_cancelled() -> Any:
+        raise asyncio.CancelledError
+
+    def cancel(self, task_id: int) -> str:
+        """Request cancellation of a queued or running task.
+
+        Thread-safe. Returns one of:
+
+        * ``"cancelled"`` -- cancellation was requested; a ``None`` result
+          will be produced for ``task_id`` (or the task was dropped before
+          starting).
+        * ``"not_found"`` -- ``task_id`` is not known to the runner (already
+          completed and collected, or never submitted).
+        """
+        self._check_thread_health()
+        with self._handles_lock:
+            handle = self._handles.get(task_id)
+        if handle is not None:
+            if handle.done():
+                return "not_found"
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(handle.cancel)
+                return "cancelled"
+        with self._active_task_ids_lock:
+            active = task_id in self._active_task_ids
+        if not active:
+            return "not_found"
+        with self._cancelled_lock:
+            self._cancelled_ids.add(task_id)
+        self._signal_new_input()
+        return "cancelled"
 
     def _drain_pending_inputs(
         self,
@@ -435,11 +482,21 @@ class AsyncTaskRunner(Generic[T]):
                     f"Task with this ID is already running."
                 )
 
-            coroutine: Coroutine[Any, Any, T] = cast(
-                Coroutine[Any, Any, T],
-                task_input.async_fn(*task_input.args, **task_input.kwargs),
-            )
-            async_task = asyncio.create_task(coroutine, name=tid)
+            with self._cancelled_lock:
+                pre_cancelled = task_input.task_id in self._cancelled_ids
+                self._cancelled_ids.discard(task_input.task_id)
+            if pre_cancelled:
+                async_task = asyncio.create_task(
+                    self._raise_cancelled(), name=tid
+                )
+            else:
+                coroutine: Coroutine[Any, Any, T] = cast(
+                    Coroutine[Any, Any, T],
+                    task_input.async_fn(*task_input.args, **task_input.kwargs),
+                )
+                async_task = asyncio.create_task(coroutine, name=tid)
+            with self._handles_lock:
+                self._handles[task_input.task_id] = async_task
             running_tasks[tid] = _Task(
                 create_time=time.monotonic_ns(),
                 task=async_task,

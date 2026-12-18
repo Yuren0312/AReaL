@@ -35,6 +35,7 @@ from areal.utils.constants import (
 from areal.utils.generation_context import GenerationLimits as _GenerationLimits
 from areal.utils.generation_context import resolve_generation_limits
 from areal.utils.seqpack import PACKING_ALGORITHMS
+from areal.infra.rollpacker.config import RollPackerConfig
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerFast
@@ -4755,6 +4756,14 @@ class PPOConfig(BaseExperimentConfig):
             "help": "Enable dynamic batch sizing in prepare_batch. When True, batch collection "
             "stops when (accepted + rejected) >= batch_size, returning only accepted results. "
             "This results in variable-sized batches of valid data."
+        },
+    )
+
+    rollpacker: RollPackerConfig = field(
+        default_factory=RollPackerConfig,
+        metadata={
+            "help": "RollPacker speculative batch scheduler (disabled by default; "
+            "see areal/infra/rollpacker)."
         },
     )
 

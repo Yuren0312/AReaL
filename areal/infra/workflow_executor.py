@@ -657,6 +657,31 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 self.logger.info(f"Enqueue rollout. {self._rollout_stats()}")
             self._input_cv.notify()
 
+    def cancel_task(self, task_id: int) -> bool:
+        """Best-effort cancellation of a queued or running rollout task.
+
+        Queued inputs are dropped before dispatch; running inputs are cancelled
+        in the AsyncTaskRunner event loop. Returns True when cancellation was
+        requested and the staleness slot was released here. Returns False when
+        the task has already completed (its result is still delivered and the
+        normal accept/reject path owns the slot).
+        """
+        with self._input_cv:
+            for index, task_input in enumerate(self._pending_inputs):
+                if task_input.task_id == task_id:
+                    del self._pending_inputs[index]
+                    with self._result_cv:
+                        self._active_task_ids.discard(task_id)
+                        self._task_callbacks.pop(task_id, None)
+                    self.staleness_manager.on_rollout_cancelled(enqueued=True)
+                    self._input_cv.notify()
+                    return True
+        status = self.runner.cancel(task_id)
+        if status == "cancelled":
+            self.staleness_manager.on_rollout_cancelled(enqueued=False)
+            return True
+        return False
+
     def wait_results(
         self, count: int, timeout: float | None = None, raise_timeout: bool = True
     ) -> list[TResult | None]:
@@ -1790,6 +1815,85 @@ class WorkflowExecutor:
 
         # Return list of trajectory dicts (filter out None)
         return [r.trajectory for r in results if r is not None]
+
+    def cancel_task(self, task_id: int) -> bool:
+        """Cancel an in-flight rollout task (best effort; see dispatcher)."""
+        if self._dispatcher is None:
+            raise RuntimeError("WorkflowExecutor is not initialized")
+        return self._dispatcher.cancel_task(task_id)
+
+    @trace_perf("workflow_executor.prepare_packed_batch", category="scheduler")
+    def prepare_packed_batch(
+        self,
+        dataloader: StatefulDataLoader,
+        workflow: RolloutWorkflow,
+        should_accept_fn: Callable[[dict[str, Any]], bool] = None,
+        group_size: int = 1,
+        extra_prompts: int = 0,
+        reward_normalization: bool = False,
+        drop_incomplete_group: bool = False,
+        min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
+        *,
+        poll_interval: float = 0.05,
+        quiesce_timeout: float = 2.0,
+        wait_timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """RollPacker variant of :meth:`prepare_batch`.
+
+        Each round submits ``batch_size + extra_prompts`` prompts concurrently,
+        accepts the first ``batch_size`` completed trajectories and returns
+        surplus prompts to the front of the prompt stream for the next round.
+        ``workflow`` must already be a packed workflow instance (e.g.
+        ``PackedRLVRWorkflow`` / ``PackedAgenticWorkflow``) that returns
+        ``group_size`` trajectories per prompt; the ``group_size`` argument is
+        accepted for trainer call-site compatibility and not forwarded.
+        """
+        del (
+            group_size,
+            reward_normalization,
+            drop_incomplete_group,
+            min_usable_group_size,
+            reward_normalization_use_std,
+            should_accept_kwargs,
+        )
+        if not hasattr(self, "_rollpacker_scheduler"):
+            from areal.infra.rollpacker.runner import PackedRoundScheduler
+            from areal.infra.rollpacker.stream import (
+                ResumablePromptStream,
+                StatefulPromptSource,
+            )
+
+            assert dataloader.batch_size is not None
+            stream = ResumablePromptStream(
+                StatefulPromptSource(dataloader), cycle=True
+            )
+            self._rollpacker_scheduler = PackedRoundScheduler(
+                stream,
+                submit=lambda data: self.submit(
+                    data=data,
+                    workflow=workflow,
+                    should_accept_fn=should_accept_fn,
+                ),
+                wait=self._wait_packed_task,
+                cancel=self.cancel_task,
+                batch_size=dataloader.batch_size,
+                extra_prompts=extra_prompts,
+                poll_interval=poll_interval,
+                quiesce_timeout=quiesce_timeout,
+                wait_timeout=wait_timeout,
+            )
+        elif extra_prompts != self._rollpacker_scheduler.extra_prompts:
+            raise ValueError(
+                "RollPacker: extra_prompts cannot change between calls of "
+                "prepare_packed_batch on the same executor"
+            )
+        return self._rollpacker_scheduler.run_round().batch
+
+    def _wait_packed_task(self, task_id: int, timeout: float) -> dict[str, Any] | None:
+        """Wait for one packed rollout task without raising on timeout."""
+        return self.wait_for_task(task_id, timeout=timeout, raise_timeout=True)
 
     def pause(self):
         """Pause request submission for async rollout.

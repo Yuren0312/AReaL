@@ -4,12 +4,16 @@ __all__ = [
     "RLVRWorkflow",
     "MultiTurnWorkflow",
     "VisionRLVRWorkflow",
+    "PackedRLVRWorkflow",
+    "PackedAgenticWorkflow",
 ]
 
 _LAZY_IMPORTS = {
     "RLVRWorkflow": "areal.workflow.rlvr",
     "MultiTurnWorkflow": "areal.workflow.multi_turn",
     "VisionRLVRWorkflow": "areal.workflow.vision_rlvr",
+    "PackedRLVRWorkflow": "areal.workflow.rlvr",
+    "PackedAgenticWorkflow": "areal.workflow.multi_turn",
 }
 
 

@@ -165,6 +165,21 @@ class StalenessManager:
             self.rollout_stat.running -= 1
             self.rollout_stat.rejected += 1
 
+    def on_rollout_cancelled(self, *, enqueued: bool = False) -> None:
+        """Callback when a queued or running rollout is cancelled.
+
+        Cancelled rollouts never reach acceptance, so they release the slot
+        they occupied: ``enqueued`` releases the enqueued counter (task was
+        dropped before dispatch); otherwise the running counter is released.
+        Both cases count as rejected.
+        """
+        with self.lock:
+            if enqueued:
+                self.rollout_stat.enqueued -= 1
+            else:
+                self.rollout_stat.running -= 1
+            self.rollout_stat.rejected += 1
+
     def get_stats(self) -> RolloutStat:
         """Get a snapshot of current rollout statistics.
 
