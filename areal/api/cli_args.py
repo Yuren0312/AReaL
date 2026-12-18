@@ -3484,6 +3484,73 @@ class BackendRoutingConfig:
 
 
 @dataclass
+class SeerRouterConfig:
+    """SEER online length-aware admission/routing plugin (Probe-then-LPT).
+
+    Disabled by default: when ``enable`` is False the inference engine uses its
+    native routing path and pays no extra cost.
+    """
+
+    enable: bool = field(
+        default=False,
+        metadata={"help": "Enable the SEER Probe-then-LPT admission/routing plugin."},
+    )
+    probe_k: int = field(
+        default=2,
+        metadata={"help": "Number of probe samples admitted first per prompt."},
+    )
+    kv_high_watermark: float = field(
+        default=0.9,
+        metadata={"help": "Workers with kv_cache_usage >= watermark are avoided."},
+    )
+    snapshot_interval_s: float = field(
+        default=0.25,
+        metadata={"help": "Background poll interval of worker scheduler load."},
+    )
+    snapshot_timeout_s: float = field(
+        default=0.25,
+        metadata={"help": "Per-worker timeout of the load snapshot RPC."},
+    )
+    snapshot_stale_s: float = field(
+        default=2.0,
+        metadata={"help": "Snapshots older than this fall back to EMA estimates."},
+    )
+    ema_alpha: float = field(
+        default=0.3,
+        metadata={"help": "Smoothing factor of the online length EMA."},
+    )
+    default_output_tokens: float = field(
+        default=512.0,
+        metadata={"help": "Cold-start generation length estimate (tokens)."},
+    )
+    max_running_per_worker: int | None = field(
+        default=None,
+        metadata={
+            "help": "Per-worker concurrency cap for the global admission gate. "
+            "None derives it from vllm.max_running_requests / max_num_seqs."
+        },
+    )
+    stats_log_interval_s: float = field(
+        default=10.0,
+        metadata={"help": "Interval of SEER route-stat log lines."},
+    )
+
+    def __post_init__(self) -> None:
+        if self.probe_k < 0:
+            raise ValueError("seer_router.probe_k must be >= 0")
+        if not (0.0 < self.kv_high_watermark <= 1.0):
+            raise ValueError("seer_router.kv_high_watermark must be in (0, 1]")
+        if not (0.0 < self.ema_alpha <= 1.0):
+            raise ValueError("seer_router.ema_alpha must be in (0, 1]")
+        if self.snapshot_interval_s <= 0 or self.snapshot_timeout_s <= 0:
+            raise ValueError("seer_router snapshot interval/timeout must be positive")
+        if self.default_output_tokens <= 0:
+            raise ValueError("seer_router.default_output_tokens must be positive")
+        if self.max_running_per_worker is not None and self.max_running_per_worker <= 0:
+            raise ValueError("seer_router.max_running_per_worker must be positive")
+
+
+@dataclass
 class InferenceEngineConfig:
     """Configuration for inference servers, including offpolicyness control."""
 
@@ -3659,6 +3726,8 @@ class InferenceEngineConfig:
     )
     backend_routing: BackendRoutingConfig = field(default_factory=BackendRoutingConfig)
     """v1 direct generation routing; independent of DataProxy owner routing."""
+    seer_router: SeerRouterConfig = field(default_factory=SeerRouterConfig)
+    """Opt-in SEER length-aware admission/routing plugin (disabled by default)."""
     poll_interval: float = field(
         default=5.0,
         metadata={

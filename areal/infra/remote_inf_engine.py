@@ -42,6 +42,14 @@ from areal.api.io_struct import (
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
+from areal.infra.seer_router import (
+    SeerConfig,
+    SeerRouter,
+    derive_max_running_per_worker,
+    extract_seer_meta,
+    fetch_scheduler_load,
+)
+from contextvars import ContextVar
 from areal.infra.group_recovery import group_recovery_for
 from areal.infra.platforms import current_platform
 from areal.infra.rollout_group import run_rollout_group
@@ -85,6 +93,11 @@ if TYPE_CHECKING:
     from areal.experimental.openai import InteractionWithTokenLogpReward
 
 RID_CACHE_SIZE = 128
+
+# Per-request worker chosen by SEER (ContextVar keeps concurrent agenerate calls isolated).
+_seer_forced_server: ContextVar[str | None] = ContextVar(
+    "areal_seer_forced_server", default=None
+)
 
 logger = logging.getLogger("RemoteInfEngine")
 
@@ -648,6 +661,7 @@ class RemoteInfEngine(InferenceEngine):
         self._proxy_gateway_addr: str | None = None
         self.local_server_processes: list[LocalInfServerInfo] = []
         self.route_client: RouteClient | None = None
+        self._seer_router: SeerRouter | None = None
 
     def _wait_for_server(self, address: str, process: subprocess.Popen | None = None):
         """Wait for a server to become healthy."""
@@ -765,6 +779,7 @@ class RemoteInfEngine(InferenceEngine):
             self._wait_for_server(addr_)
         self.server_idx = random.randint(0, len(self.addresses) - 1)
         self.logger.info("Servers are all ready!")
+        self._init_seer_router()
 
         self.workflow_executor = WorkflowExecutor(
             config=self.config,
@@ -778,6 +793,9 @@ class RemoteInfEngine(InferenceEngine):
     def destroy(self):
         """Destroy the engine and clean up resources."""
         self._initialized = False
+        if getattr(self, "_seer_router", None) is not None:
+            self._seer_router.stop()
+            self._seer_router = None
         try:
             if self._workflow_executor is not None:
                 self._workflow_executor.destroy()
@@ -1108,7 +1126,44 @@ class RemoteInfEngine(InferenceEngine):
             f"Expected callable or string module path."
         )
 
-    def choose_server(self) -> str:
+    def _init_seer_router(self) -> None:
+        """Build the SEER router when ``seer_router.enable`` is True (no-op otherwise)."""
+        seer_cfg = getattr(self.config, "seer_router", None)
+        if seer_cfg is None or not getattr(seer_cfg, "enable", False):
+            self._seer_router = None
+            return
+        if getattr(self, "route_client", None) is not None:
+            # Backend Router owns dispatch; SEER only applies to direct routing.
+            self.logger.warning("SEER plugin is skipped when backend routing is enabled")
+            self._seer_router = None
+            return
+        cfg = SeerConfig.from_obj(seer_cfg)
+        max_running = derive_max_running_per_worker(self.config, seer_cfg)
+        if max_running is None:
+            self.logger.warning(
+                "SEER: max_running_requests/max_num_seqs not found in config; "
+                "admission queueing is disabled (routing/balancing still active)"
+            )
+        else:
+            cfg.max_running_per_worker = max_running
+        endpoint = cfg.load_endpoint
+        timeout_s = cfg.snapshot_timeout_s
+        provider = lambda addr: fetch_scheduler_load(  # noqa: E731
+            addr, timeout_s, endpoint=endpoint
+        )
+        self._seer_router = SeerRouter(
+            list(self.addresses), cfg, load_provider=provider, logger=self.logger
+        )
+        self._seer_router.start()
+        self.logger.info(
+            "SEER plugin enabled: workers=%d capacity=%s probe_k=%d kv_watermark=%.2f",
+            len(self.addresses),
+            self._seer_router.capacity,
+            cfg.probe_k,
+            cfg.kv_high_watermark,
+        )
+
+    def choose_server(self, meta=None) -> str:
         """Choose a server based on the routing strategy.
 
         Returns
@@ -1121,6 +1176,8 @@ class RemoteInfEngine(InferenceEngine):
         NotImplementedError
             If routing strategy other than round-robin is used
         """
+        if self._seer_router is not None and meta is not None:
+            return self._seer_router.pick_worker(meta)
         if self.config.routing_strategy == "round_robin":
             server = self.addresses[self.server_idx]
             self.server_idx = (self.server_idx + 1) % len(self.addresses)
@@ -1153,6 +1210,8 @@ class RemoteInfEngine(InferenceEngine):
             await asyncio.shield(self.route_client.close_session(session, session_id))
 
     async def agenerate(self, req: ModelRequest) -> ModelResponse:
+        if self._seer_router is not None and getattr(self, "route_client", None) is None:
+            return await self._seer_agenerate(req)
         if (
             getattr(self, "route_client", None) is not None
             and current_backend_session.get() is None
@@ -1160,6 +1219,26 @@ class RemoteInfEngine(InferenceEngine):
             async with backend_session(self):
                 return await self._agenerate(req)
         return await self._agenerate(req)
+
+    async def _seer_agenerate(self, req: ModelRequest) -> ModelResponse:
+        """SEER path: admission (Probe-then-LPT) -> worker pin -> generate -> feedback."""
+        from areal.infra import workflow_context as _wf_ctx
+
+        meta = extract_seer_meta(req, _wf_ctx.get())
+        server_addr = await self._seer_router.acquire_and_route(meta)
+        token = _seer_forced_server.set(server_addr)
+        try:
+            resp = await self._agenerate(req)
+        except BaseException:
+            self._seer_router.on_complete(meta, 0, address=server_addr, success=False)
+            raise
+        else:
+            self._seer_router.on_complete(
+                meta, float(len(resp.output_tokens)), address=server_addr, success=True
+            )
+            return resp
+        finally:
+            _seer_forced_server.reset(token)
 
     async def _agenerate(self, req: ModelRequest) -> ModelResponse:
         """Asynchronously generate a response for the given request.
@@ -1211,7 +1290,10 @@ class RemoteInfEngine(InferenceEngine):
         final_routed_experts: np.ndarray | None = None
 
         # A single "rid" shares the same server to allow KV cache reuse
-        if getattr(self, "route_client", None) is not None:
+        seer_server = _seer_forced_server.get()
+        if seer_server is not None:
+            server_addr = seer_server  # SEER already admitted and routed this request.
+        elif getattr(self, "route_client", None) is not None:
             server_addr = None  # Each actual execution gets its own lease address.
         elif req.rid in self.rid_to_address:
             server_addr = self.rid_to_address[req.rid]

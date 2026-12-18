@@ -76,11 +76,20 @@ class MultiTurnWorkflow(RolloutWorkflow):
         is_truncated = False
         while reward == 0.0 and t < self.max_turns:
             # Send generate request to get the response.
+            ctx = workflow_context.get()
+            seer_prompt_id = (
+                f"task:{ctx.task_id}" if ctx.task_id is not None else uuid.uuid4().hex
+            )
             req = ModelRequest(
                 rid=uuid.uuid4().hex,
                 input_ids=input_ids,
                 gconfig=self.gconfig.new(n_samples=1),
                 tokenizer=self.tokenizer,
+                metadata=dict(
+                    prompt_id=seer_prompt_id,
+                    sample_idx=ctx.sample_idx if ctx.sample_idx is not None else 0,
+                    turn_index=t,
+                ),
             )
             resp = await engine.agenerate(req)
             # Only the final turn determines whether the trajectory itself was
