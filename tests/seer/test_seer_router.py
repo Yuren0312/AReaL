@@ -531,6 +531,45 @@ def test_router_on_probe_progress_raises_priority_of_queued_siblings():
     asyncio.run(scenario())
 
 
+def test_router_stickiness_is_per_trajectory_not_per_prompt():
+    async def scenario():
+        router = SeerRouter(["w0", "w1"], SeerConfig(), capacity=None)
+        # turn 0: two samples of the same prompt spread across the two DPs and
+        # each trajectory binds to its own worker.
+        m_a0 = SeerMeta("p", sample_idx=0, turn_index=0)
+        m_b0 = SeerMeta("p", sample_idx=1, turn_index=0)
+        a0 = await router.acquire_and_route(m_a0)
+        b0 = await router.acquire_and_route(m_b0)
+        assert {a0, b0} == {"w0", "w1"}
+        router.on_complete(m_a0, 100, address=a0)
+        router.on_complete(m_b0, 100, address=b0)
+
+        # Even with one worker busier, each continuation turn returns to the
+        # worker holding its own trajectory's KV prefix cache.
+        with router._lock:
+            router._inflight["w0"] = 5
+        m_a1 = SeerMeta("p", sample_idx=0, turn_index=1)
+        m_b1 = SeerMeta("p", sample_idx=1, turn_index=1)
+        assert await router.acquire_and_route(m_a1) == a0
+        assert await router.acquire_and_route(m_b1) == b0
+        router.on_complete(m_a1, 50, address=a0)
+        router.on_complete(m_b1, 50, address=b0)
+
+        # A trajectory first seen on turn >= 1 binds on first sight and sticks.
+        with router._lock:
+            router._inflight["w0"] = 0
+            router._inflight["w1"] = 0
+            router._pending_tokens["w0"] = 0.0
+            router._pending_tokens["w1"] = 0.0
+        m_c1 = SeerMeta("p", sample_idx=2, turn_index=1)
+        c1 = await router.acquire_and_route(m_c1)
+        assert c1 in {"w0", "w1"}
+        router.on_complete(m_c1, 50, address=c1)
+        assert router.pick_worker(SeerMeta("p", sample_idx=2, turn_index=2)) == c1
+
+    asyncio.run(scenario())
+
+
 def test_router_rejects_empty_addresses():
     with pytest.raises(ValueError):
         SeerRouter([], SeerConfig())

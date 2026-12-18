@@ -21,9 +21,11 @@ Design pillars (see ``docs/seer/DESIGN.md``):
 * :class:`LengthTracker` -- online per-prompt length estimate: completed
   samples update an EMA; in-flight probe progress raises a lower bound so long
   tail prompts float to the head of the LPT queue.
-* :class:`SeerRouter` -- orchestration: admission -> cross-DP spread for the
-  same prompt -> KV high-watermark avoidance -> least remaining tokens ->
-  session stickiness for multi-turn continuations.
+* :class:`SeerRouter` -- orchestration: admission -> per-trajectory session
+  stickiness -> KV high-watermark avoidance -> cross-DP spread for the same
+  prompt -> least remaining tokens. Stickiness is bound per trajectory
+  ``(prompt_id, sample_idx)`` so each sample keeps its own KV prefix cache
+  while sibling samples keep spreading across DPs on continuation turns.
 
 The module only depends on the Python standard library so it can be unit tested
 without Ray, GPU/NPU or a running inference server.
@@ -159,6 +161,11 @@ class SeerMeta:
     @property
     def is_continuation(self) -> bool:
         return self.turn_index >= 1
+
+    @property
+    def trajectory_key(self) -> tuple[str, int]:
+        """Per-trajectory stickiness key: one KV prefix per sample trajectory."""
+        return (self.prompt_id, self.sample_idx)
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -661,7 +668,7 @@ class SeerRouter:
         )
 
         # routing state
-        self._binding: dict[str, str] = {}
+        self._binding: dict[tuple[str, int], str] = {}
         self._prompt_workers: dict[str, dict[str, int]] = {}
         self._inflight: dict[str, int] = {a: 0 for a in self.addresses}
         self._pending_tokens: dict[str, float] = {a: 0.0 for a in self.addresses}
@@ -710,9 +717,12 @@ class SeerRouter:
         """Select an inference worker for ``meta`` (pure function of state)."""
         with self._lock:
             fresh = self._fresh_snapshots()
-            bound = self._binding.get(meta.prompt_id)
+            bound = self._binding.get(meta.trajectory_key)
 
-            # 1) Session stickiness for multi-turn continuations.
+            # 1) Session stickiness for multi-turn continuations. Keyed by
+            #    (prompt_id, sample_idx): each trajectory returns to the worker
+            #    that holds its own KV prefix cache; sibling samples are not
+            #    collapsed onto one DP.
             if meta.is_continuation and bound in self.addresses:
                 snap = fresh.get(bound)
                 if snap is None or snap.kv_cache_usage < self.config.kv_high_watermark:
@@ -772,11 +782,15 @@ class SeerRouter:
         )
         with self._lock:
             address = self.pick_worker(meta, est)
-            if meta.turn_index == 0 or meta.prompt_id not in self._binding:
-                self._binding.setdefault(meta.prompt_id, address)
+            key = meta.trajectory_key
+            if meta.turn_index == 0 or key not in self._binding:
+                # turn 0 writes the trajectory binding (first write wins);
+                # a trajectory first seen on turn >= 1 is bound here too.
+                self._binding.setdefault(key, address)
             elif meta.is_continuation:
-                # Re-bind if a sticky worker was over the KV watermark.
-                self._binding[meta.prompt_id] = address
+                # Re-bind this trajectory if its sticky worker was over the
+                # KV watermark (or otherwise re-selected).
+                self._binding[key] = address
             per_prompt = self._prompt_workers.setdefault(meta.prompt_id, {})
             per_prompt[address] = per_prompt.get(address, 0) + 1
             self._inflight[address] = self._inflight.get(address, 0) + 1
