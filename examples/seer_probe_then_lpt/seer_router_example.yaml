@@ -1,7 +1,7 @@
 # SEER (Probe-then-LPT) online length-aware scheduling plugin -- example overlay.
-# Copy the `inference.seer_router` block into your training config (or merge with the
+# Copy the `rollout.seer_router` block into your training config (or merge with the
 # base experiment YAML you already use); everything else stays identical to the baseline run.
-inference:
+rollout:
   seer_router:
     enable: true            # false (default) -> native AReaL routing, zero overhead
     probe_k: 2              # samples per prompt admitted first to probe generation length

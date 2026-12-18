@@ -2,7 +2,7 @@
 
 SEER reorders **when** and **where** requests of the same rollout step are dispatched
 inside `RemoteInfEngine` (it never changes sampling semantics, never drops/defers/truncates
-a sample, and keeps strict 0-staleness). With `inference.seer_router.enable=false` (default)
+a sample, and keeps strict 0-staleness). With `rollout.seer_router.enable=false` (default)
 AReaL behaves exactly as before with zero extra threads and zero polling.
 
 ## What it does
@@ -37,7 +37,7 @@ pytest -q tests/seer/test_seer_router.py   # expected: 24 passed
 
 ## Enable in a training run
 
-Copy the `inference.seer_router` block from
+Copy the `rollout.seer_router` block from
 `examples/seer_probe_then_lpt/seer_router_example.yaml` into your config and set
 `enable: true` (baseline run: `enable: false`). Everything else (model, data, parallelism,
 sampling parameters) must stay identical between the two runs.

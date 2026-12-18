@@ -28,12 +28,12 @@ pytest -q tests/seer/test_seer_router.py
 
 # 2.2 拉起 Ray 集群（Head + Worker），按 AReaL 官方脚本启动
 # 2.3 基线 run：复用任务配置，仅追加
-#     ++inference.seer_router.enable=false
+#     ++rollout.seer_router.enable=false
 # 2.4 SEER run：只改
-#     ++inference.seer_router.enable=true ++inference.seer_router.probe_k=2
+#     ++rollout.seer_router.enable=true ++rollout.seer_router.probe_k=2
 #     （其余模型 checkpoint / 数据集顺序 / 并行切分 / 推理并发上限 / 采样参数保持完全一致）
 #     max_running_requests 未显式设置时由配置自动推导；如需显式覆盖：
-#     ++inference.seer_router.max_running_per_worker=<N>
+#     ++rollout.seer_router.max_running_per_worker=<N>
 # 2.5 至少 1 个完整 Epoch 或 >= 50 步；保存配置文件、启动命令、commit id、训练日志与路由统计日志
 ```
 
