@@ -1664,20 +1664,90 @@ class RolloutController:
         trajectories = [r.trajectory if r is not None else None for r in results]
         return [t for t in trajectories if t is not None]
 
-    def prepare_packed_batch(self, *args, **kwargs) -> list[dict[str, Any]]:
-        """RollPacker batch preparation.
+    def prepare_packed_batch(
+        self,
+        dataloader: StatefulDataLoader,
+        workflow: WorkflowLike,
+        workflow_kwargs: dict[str, Any] | None = None,
+        should_accept_fn: Callable[[dict[str, Any]], bool] | str | None = None,
+        group_size: int = 1,
+        extra_prompts: int = 0,
+        dynamic_bs: bool = False,
+        reward_normalization: bool = False,
+        drop_incomplete_group: bool = False,
+        min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
+        poll_interval: float = 0.05,
+        quiesce_timeout: float = 2.0,
+        wait_timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """RollPacker batch preparation on the distributed RPC path.
 
-        Not implemented on the distributed RolloutController RPC path yet:
-        per-task cancellation and prompt-stream state must live on the
-        dispatcher that owns the tasks. Use the single-process
-        WorkflowExecutor / RemoteInfEngine rollout path with
-        ``rollpacker.enable=true``.
+        Runs the same :class:`PackedRoundScheduler` used by
+        :class:`WorkflowExecutor` / :class:`RemoteInfEngine`, but submits each
+        prompt as a ``_RemoteRolloutTaskInput`` through this controller's
+        dispatcher and waits/cancels by ``task_id``. The packed workflow is
+        submitted with ``group_size=1`` so the worker does not wrap it in a
+        ``GroupedRolloutWorkflow``; its own ``group_size``/``extra_samples``
+        arrive via ``workflow_kwargs``.
         """
-        raise NotImplementedError(
-            "rollpacker.enable=True is not supported on the distributed "
-            "RolloutController path yet; use the WorkflowExecutor/"
-            "RemoteInfEngine rollout backend."
+        del dynamic_bs, reward_normalization, drop_incomplete_group
+        del reward_normalization_use_std
+        validate_rollout_group_sizes(group_size, min_usable_group_size)
+        workflow_str = self._resolve_workflow_str(workflow)
+        should_accept_fn = self._resolve_should_accept_fn(
+            should_accept_fn, should_accept_kwargs
         )
+        if workflow_kwargs is None:
+            workflow_kwargs = {}
+        assert dataloader.batch_size is not None
+
+        if not hasattr(self, "_rollpacker_scheduler"):
+            from areal.infra.rollpacker.runner import PackedRoundScheduler
+            from areal.infra.rollpacker.stream import (
+                ResumablePromptStream,
+                StatefulPromptSource,
+            )
+
+            stream = ResumablePromptStream(
+                StatefulPromptSource(dataloader), cycle=True
+            )
+            self._rollpacker_scheduler = PackedRoundScheduler(
+                stream,
+                submit=lambda data: self.submit(
+                    data=data,
+                    workflow=workflow_str,
+                    workflow_kwargs=workflow_kwargs,
+                    should_accept_fn=should_accept_fn,
+                    group_size=1,
+                ),
+                wait=self._wait_packed_task,
+                cancel=self.dispatcher.cancel_task,
+                batch_size=dataloader.batch_size,
+                extra_prompts=extra_prompts,
+                poll_interval=poll_interval,
+                quiesce_timeout=quiesce_timeout,
+                wait_timeout=wait_timeout,
+            )
+        elif extra_prompts != self._rollpacker_scheduler.extra_prompts:
+            raise ValueError(
+                "RollPacker: extra_prompts cannot change between calls of "
+                "prepare_packed_batch on the same controller"
+            )
+        return self._rollpacker_scheduler.run_round().batch
+
+    def _wait_packed_task(self, task_id: int, timeout: float) -> dict[str, Any] | None:
+        """Wait for one packed remote rollout task without raising on timeout."""
+        result = self.dispatcher.wait_for_task(
+            task_id, timeout=timeout, raise_timeout=True
+        )
+        if result is None:
+            return None
+        unwrapped = unwrap_workflow_result(result)
+        if unwrapped is None:
+            return None
+        return unwrapped.trajectory
 
     def compute_logp(self, data: list[dict[str, Any]]) -> list[Any]:
         """Compute token log-probabilities for trajectories via remote workers."""
