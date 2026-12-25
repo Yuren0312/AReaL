@@ -59,10 +59,8 @@ pytest tests/infra/test_rollpacker.py -q
 
 ## Known limitations
 
-* Distributed `RolloutController` RPC path is not supported yet (see above).
-* Prompt-stream `state_dict` / `load_state_dict` are exposed on
-  `ResumablePromptStream`, but are not yet wired into `recover_handler`;
-  on checkpoint recovery, deferred (extra) prompts may be re-read from the
-  dataloader.
+* `ResumablePromptStream` state (deferred FIFO + source/dataloader cursor) is
+  merged into `RecoverHandler` dataloader state (`_areal_rollpacker_stream`)
+  by `PPOTrainer._save_recover_checkpoint` and restored on resume.
 * `reward_normalization` continues to be applied downstream from
   `rollout_group` rewards, matching the non-packed tensor-dict path.

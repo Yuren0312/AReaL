@@ -1713,6 +1713,10 @@ class RolloutController:
             stream = ResumablePromptStream(
                 StatefulPromptSource(dataloader), cycle=True
             )
+            pending_state = getattr(self, "_rollpacker_state_pending", None)
+            if pending_state is not None:
+                stream.load_state_dict(pending_state)
+                self._rollpacker_state_pending = None
             self._rollpacker_scheduler = PackedRoundScheduler(
                 stream,
                 submit=lambda data: self.submit(
@@ -1736,6 +1740,17 @@ class RolloutController:
                 "prepare_packed_batch on the same controller"
             )
         return self._rollpacker_scheduler.run_round().batch
+
+    def packed_stream_state(self) -> dict[str, Any] | None:
+        """Return RollPacker prompt-stream state for checkpointing."""
+        scheduler = getattr(self, "_rollpacker_scheduler", None)
+        if scheduler is None:
+            return None
+        return scheduler.stream.state_dict()
+
+    def load_packed_stream_state(self, state: dict[str, Any] | None) -> None:
+        """Schedule a RollPacker prompt-stream state to restore on next round."""
+        self._rollpacker_state_pending = state
 
     def _wait_packed_task(self, task_id: int, timeout: float) -> dict[str, Any] | None:
         """Wait for one packed remote rollout task without raising on timeout."""

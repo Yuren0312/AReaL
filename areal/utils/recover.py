@@ -154,6 +154,7 @@ class RecoverInfo:
 
 class RecoverHandler:
     _SAMPLER_EPOCH_KEY = "_areal_distributed_sampler_epoch"
+    _ROLLPACKER_STREAM_KEY = "_areal_rollpacker_stream"
 
     def __init__(self, config: RecoverConfig, ft_spec: FinetuneSpec):
         self.config = config
@@ -169,6 +170,7 @@ class RecoverHandler:
             freq_step=config.freq_steps,
             freq_sec=config.freq_secs,
         )
+        self.rollpacker_stream_state: dict[str, Any] | None = None
 
     @staticmethod
     def recover_info_path(
@@ -303,6 +305,7 @@ class RecoverHandler:
         tokenizer: PreTrainedTokenizerFast | None = None,
         processor: AutoProcessor | None = None,
         base_model_path: str | None = None,
+        extra_dataloader_state: dict[str, Any] | None = None,
     ):
         if self.config.mode in ("disabled", "off"):
             return
@@ -321,6 +324,8 @@ class RecoverHandler:
         sampler = getattr(dataloader, "sampler", None)
         if isinstance(sampler, DistributedSampler):
             dataloader_info[self._SAMPLER_EPOCH_KEY] = sampler.epoch
+        if extra_dataloader_state is not None and isinstance(dataloader_info, dict):
+            dataloader_info[self._ROLLPACKER_STREAM_KEY] = extra_dataloader_state
 
         recover_info = RecoverInfo(
             last_step_info=self.last_step_info,
@@ -477,6 +482,11 @@ class RecoverHandler:
             evaluator.load_state_dict(recover_info.evaluator_info)
             stats_logger.load_state_dict(recover_info.stats_logger_info)
             dataloader_info = recover_info.dataloader_info.copy()
+            self.rollpacker_stream_state = None
+            if isinstance(dataloader_info, dict):
+                self.rollpacker_stream_state = dataloader_info.pop(
+                    self._ROLLPACKER_STREAM_KEY, None
+                )
             sampler_epoch = dataloader_info.pop(self._SAMPLER_EPOCH_KEY, None)
             dataloader.load_state_dict(dataloader_info)
             sampler = getattr(dataloader, "sampler", None)

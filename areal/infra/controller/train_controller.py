@@ -899,6 +899,16 @@ class TrainController:
             min_usable_group_size=min_usable_group_size,
         )
 
+    def packed_stream_state(self) -> dict[str, Any] | None:
+        """Return RollPacker prompt-stream state if the rollout owns one."""
+        fn = getattr(self.rollout, "packed_stream_state", None)
+        return fn() if callable(fn) else None
+
+    def load_packed_stream_state(self, state: dict[str, Any] | None) -> None:
+        fn = getattr(self.rollout, "load_packed_stream_state", None)
+        if callable(fn):
+            fn(state)
+
     def rollout_batch(
         self,
         data: list[dict[str, Any]],

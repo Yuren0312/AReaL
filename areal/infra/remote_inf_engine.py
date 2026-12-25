@@ -2016,6 +2016,13 @@ class RemoteInfEngine(InferenceEngine):
             wait_timeout=wait_timeout,
         )
 
+    def packed_stream_state(self) -> dict[str, Any] | None:
+        """Return RollPacker prompt-stream state for checkpointing."""
+        return self.workflow_executor.packed_stream_state()
+
+    def load_packed_stream_state(self, state: dict[str, Any] | None) -> None:
+        self.workflow_executor.load_packed_stream_state(state)
+
     @trace_perf("remote_inf_engine.pause_generation", category="misc")
     def pause_generation(self):
         """Pause request submission for async rollout."""

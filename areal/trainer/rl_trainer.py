@@ -656,6 +656,16 @@ class PPOTrainer:
             colocated_rollout=self._is_actor_rollout_colocated(config),
         )
 
+        # Restore RollPacker prompt-stream state (deferred FIFO + dataloader
+        # cursor) if the recovered checkpoint carries one.
+        rp_state = getattr(self.recover_handler, "rollpacker_stream_state", None)
+        if rp_state is not None:
+            for owner in (self.rollout, self.actor):
+                fn = getattr(owner, "load_packed_stream_state", None)
+                if callable(fn):
+                    fn(rp_state)
+                    break
+
         # After recovery, sync the staleness manager so its capacity formula
         # stays bounded despite the version jumping from 0 to recovery_version.
         if self.recover_info is not None:
@@ -2016,6 +2026,13 @@ class PPOTrainer:
             epoch_step=epoch_step,
             steps_per_epoch=len(self.train_dataloader),
         )
+        rp_state = None
+        for owner in (getattr(self, "rollout", None), getattr(self, "actor", None)):
+            fn = getattr(owner, "packed_stream_state", None)
+            if callable(fn):
+                rp_state = fn()
+                if rp_state is not None:
+                    break
         self.recover_handler.dump(
             self._recover_engines(),
             step_info,
@@ -2025,6 +2042,7 @@ class PPOTrainer:
             self.train_dataloader,
             tokenizer=self.tokenizer,
             processor=self.processor,
+            extra_dataloader_state=rp_state,
         )
 
         if not is_single_controller():
